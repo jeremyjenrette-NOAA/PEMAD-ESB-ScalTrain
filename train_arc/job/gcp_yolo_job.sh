@@ -13,6 +13,11 @@
 # (Scallop is single-stage and keeps its own scripts: gcp_yolo_scallop_job.sh / gcp_eval_scallop.sh.)
 #
 # Steps -1, 1 and 2 are skipped when their outputs already exist; FORCE_PREP=1 redoes them.
+#
+# Classifier only (reuse a trained detector, skip Steps 3-4):
+#   STAGE1_RUN=output/<earlier run name> ./job/gcp_yolo_job.sh crab
+# The new run folder gets a copy of that run's detector weights and Stage 1 eval,
+# then Steps 5-6 run as usual. Its name ends in _cls so it is easy to tell apart.
 # To add a new system: add job/systems/<name>.env and config/<LABEL>_taxonomy.json.
 # Run from train_arc/.
 # ==============================================================================
@@ -41,7 +46,7 @@ JOB_ID="gcp_$(date +%Y%m%d_%H%M%S)"
 export SLURM_JOB_ID="${JOB_ID}"   # run_yolo.py reads this for the run name
 
 MODEL_TAG=$(basename "$MODEL" .pt | tr '.-' '__')
-RUN_NAME="${YEAR}${LABEL}_${MODEL_TAG}_${JOB_ID}"
+RUN_NAME="${YEAR}${LABEL}_${MODEL_TAG}_${JOB_ID}${STAGE1_RUN:+_cls}"
 RUN_DIR="${PROJECT_DIR}/${RUN_NAME}"
 BEST_WEIGHTS="${RUN_DIR}/weights/best.pt"
 
@@ -51,6 +56,7 @@ echo "RUN NAME          : ${RUN_NAME}"
 echo "ORIGINAL YOLO ROOT: ${ORIGINAL_YOLO_ROOT}"
 echo "STAGE 1 ROOT      : ${STAGE1_ROOT}"
 echo "OUTPUT DIR        : ${RUN_DIR}"
+echo "STAGE 1 REUSED    : ${STAGE1_RUN:-no (training a new detector)}"
 echo "--------------------------------------------------"
 
 # ─── Step -1: build the multi-class YOLO set from the raw layout, if needed ───
@@ -99,48 +105,59 @@ else
     echo "Step 2 skipped: ${CROP_DIR}/crop_manifest.csv exists (FORCE_PREP=1 to redo)"
 fi
 
-# ─── Step 3: train Stage 1 (broad) detector ───────────────────────────────────
-python config/run_yolo.py \
-    --year "${YEAR}" \
-    --data_root "${STAGE1_ROOT}" \
-    --model "${MODEL}" \
-    --label "${LABEL}" \
-    --epochs "${EPOCHS}" \
-    --imgsz 1024 \
-    --batch 16 \
-    --workers 0 \
-    --project_dir "${PROJECT_DIR}" \
-    --run_tag "" \
-    --exist_ok
-
-[ -f "${BEST_WEIGHTS}" ] || { echo "ERROR: weights not generated at ${BEST_WEIGHTS}"; exit 1; }
-
-source config/write_val.sh
-VAL_IMG_CSV="${RUN_DIR}/eval/val_images${YEAR}_${MODEL_TAG}.csv"
-write_val_image_csv "${STAGE1_ROOT}" "$VAL_IMG_CSV"
-
-# ─── Step 4: Stage 1 evaluation (GT labels come from the ORIGINAL multi-class set, taxonomy-validated) ──
 S1_OUT="${RUN_DIR}/eval/autotest.csv"
 
-python config/eval_yolo_detections_hung_multi.py \
-    --year "${YEAR}" \
-    --model_name "${MODEL_TAG}" \
-    --run_dir "${RUN_DIR}" \
-    --weights "${BEST_WEIGHTS}" \
-    --data_root "${STAGE1_ROOT}" \
-    --gt_data_root "${ORIGINAL_YOLO_ROOT}" \
-    --taxonomy_json "${TAXONOMY_JSON}" \
-    --out_csv "${S1_OUT}" \
-    --gt_out_csv "${RUN_DIR}/eval/mantest.csv" \
-    --out_fn_csv "${RUN_DIR}/eval/fn.csv" \
-    --imgsz 1024 \
-    --conf 0.01 \
-    --nms_iou 0.65 \
-    --match_iou 0.1 \
-    --max_det "${MAX_DET}" \
-    --device 0 \
-    --batch 4 \
-    --spname ${BROAD_CLASS_NAME}
+if [ -n "${STAGE1_RUN:-}" ]; then
+    # ─── Steps 3-4 reused from an earlier run ───────────────────────────────────
+    [ -f "${STAGE1_RUN}/weights/best.pt" ] || { echo "ERROR: no ${STAGE1_RUN}/weights/best.pt"; exit 1; }
+    [ -f "${STAGE1_RUN}/eval/autotest.csv" ] || { echo "ERROR: no ${STAGE1_RUN}/eval/autotest.csv"; exit 1; }
+    mkdir -p "${RUN_DIR}/weights" "${RUN_DIR}/eval"
+    cp "${STAGE1_RUN}/weights/best.pt" "${BEST_WEIGHTS}"
+    cp "${STAGE1_RUN}"/eval/*.csv "${RUN_DIR}/eval/"
+    echo "${STAGE1_RUN}" > "${RUN_DIR}/STAGE1_SOURCE.txt"
+    echo "Steps 3-4 skipped: detector and Stage 1 eval copied from ${STAGE1_RUN}"
+else
+    # ─── Step 3: train Stage 1 (broad) detector ───────────────────────────────────
+    python config/run_yolo.py \
+        --year "${YEAR}" \
+        --data_root "${STAGE1_ROOT}" \
+        --model "${MODEL}" \
+        --label "${LABEL}" \
+        --epochs "${EPOCHS}" \
+        --imgsz 1024 \
+        --batch 16 \
+        --workers 0 \
+        --project_dir "${PROJECT_DIR}" \
+        --run_tag "" \
+        --exist_ok
+
+    [ -f "${BEST_WEIGHTS}" ] || { echo "ERROR: weights not generated at ${BEST_WEIGHTS}"; exit 1; }
+
+    source config/write_val.sh
+    VAL_IMG_CSV="${RUN_DIR}/eval/val_images${YEAR}_${MODEL_TAG}.csv"
+    write_val_image_csv "${STAGE1_ROOT}" "$VAL_IMG_CSV"
+
+    # ─── Step 4: Stage 1 evaluation (GT labels come from the ORIGINAL multi-class set, taxonomy-validated) ──
+    python config/eval_yolo_detections_hung_multi.py \
+        --year "${YEAR}" \
+        --model_name "${MODEL_TAG}" \
+        --run_dir "${RUN_DIR}" \
+        --weights "${BEST_WEIGHTS}" \
+        --data_root "${STAGE1_ROOT}" \
+        --gt_data_root "${ORIGINAL_YOLO_ROOT}" \
+        --taxonomy_json "${TAXONOMY_JSON}" \
+        --out_csv "${S1_OUT}" \
+        --gt_out_csv "${RUN_DIR}/eval/mantest.csv" \
+        --out_fn_csv "${RUN_DIR}/eval/fn.csv" \
+        --imgsz 1024 \
+        --conf 0.01 \
+        --nms_iou 0.65 \
+        --match_iou 0.1 \
+        --max_det "${MAX_DET}" \
+        --device 0 \
+        --batch 4 \
+        --spname ${BROAD_CLASS_NAME}
+fi
 
 # ─── Step 5: train Stage 2 hierarchical classifier ────────────────────────────
 python config/train_classifier.py \
@@ -149,7 +166,10 @@ python config/train_classifier.py \
     --backbone "${CLS_BACKBONE}" \
     --epochs "${CLS_EPOCHS}" \
     --num_workers 0 \
-    --out_weights "${RUN_DIR}/weights/${LABEL}_tax.pt"
+    --out_weights "${RUN_DIR}/weights/${LABEL}_tax.pt" \
+    --class_balance "${CLS_BALANCE:-sqrt}"
+
+cp "${TAXONOMY_JSON}" "${RUN_DIR}/weights/${LABEL}_taxonomy.json"   # the taxonomy these weights were trained with
 
 # ─── Step 6: two-stage cascade evaluation ─────────────────────────────────────
 python config/eval_two_stage_predictions.py \

@@ -1,6 +1,9 @@
 {
   "dataset_name": "Starfish_Asteroidea",
-  "ranks": ["genus", "species"],
+  "ranks": [
+    "genus",
+    "species"
+  ],
   "classes": {
     "0": {
       "name": "asterias_forbesi",
@@ -31,7 +34,7 @@
       "genus": "Henricia",
       "species": "sp",
       "genus_id": 2,
-      "species_id": 3,
+      "species_id": -100,
       "is_resolved_species": false
     },
     "4": {
@@ -39,7 +42,7 @@
       "genus": "Leptasterias",
       "species": "tenera",
       "genus_id": 3,
-      "species_id": 4,
+      "species_id": 3,
       "is_resolved_species": true
     },
     "5": {
@@ -47,7 +50,7 @@
       "genus": "Sclerasterias",
       "species": "sp",
       "genus_id": 4,
-      "species_id": 5,
+      "species_id": -100,
       "is_resolved_species": false
     }
   },
@@ -62,8 +65,7 @@
     "0": "forbesi",
     "1": "vulgaris",
     "2": "americanus",
-    "3": "henricia_sp",
-    "4": "tenera",
-    "5": "sclerasterias_sp"
-  }
+    "3": "tenera"
+  },
+  "notes": "2026-12-04: genus-only classes (henricia, sclerasterias) have species_id -100: they train the genus head only and are masked out of the species loss, which is computed within the true genus. Species ids re-indexed 0..3."
 }
