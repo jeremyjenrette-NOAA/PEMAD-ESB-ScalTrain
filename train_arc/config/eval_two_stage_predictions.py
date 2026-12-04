@@ -13,6 +13,15 @@
 #          taxonomy) so genus-level-only classes (e.g. Henricia,
 #          Sclerasterias) are surfaced instead of silently forced into one
 #          of the fully-resolved species.
+#
+# 2026-12-04  Genus-only classes now carry species_id -100 (they train the
+#             genus head only). A genus with no species slot is reported by
+#             its genus-only class name (e.g. "henricia"), with the genus
+#             confidence. A genus-only ground truth (e.g. cancer_sp) is scored
+#             at genus level. stage2_conf is p(species | predicted genus): the
+#             species head is trained within the true genus, so its softmax
+#             across genera has no meaning. conf_<species> columns hold
+#             p(genus) x p(species | genus).
 # ==============================================================================
 
 import argparse
@@ -58,36 +67,28 @@ def classify_detector_boxes(
     genus_id_map, _ = parse_taxonomy_config(taxonomy_config)
     num_genera = len(genus_id_map)
 
-    # Map species_id to fine-grained class name (now includes genus-only
-    # placeholder classes, since they carry a real species_id in the
-    # taxonomy instead of the old -100 exclusion sentinel).
+    # Species slots (resolved species) and genus-only classes (species_id -100).
     species_id_to_classname = {}
     species_id_is_resolved = {}
     genus_id_to_species_ids = {gid: [] for gid in genus_id_map}
+    genus_id_to_genus_only_name = {}
 
     for cls_info in classes.values():
         sp_id = cls_info.get("species_id", -100)
+        gid = cls_info.get("genus_id")
         if sp_id == -100:
-            # Reserved for boxes with NO taxonomic info at all (not even
-            # genus). None of the currently defined classes should hit this;
-            # if one does, it has no species-head slot and is excluded here
-            # exactly as before.
+            if gid is not None:
+                genus_id_to_genus_only_name[gid] = cls_info.get("name")
             continue
         species_id_to_classname[sp_id] = cls_info.get("name")
         species_id_is_resolved[sp_id] = cls_info.get("is_resolved_species", True)
-        gid = cls_info.get("genus_id")
         if gid is not None:
             genus_id_to_species_ids.setdefault(gid, []).append(sp_id)
 
     num_species = len(species_id_to_classname)
     species_names = [species_id_to_classname[i] for i in sorted(species_id_to_classname.keys())]
     genus_names = [genus_id_map[i] for i in sorted(genus_id_map.keys())]
-
-    genera_with_no_species_slot = [genus_id_map[g] for g, sids in genus_id_to_species_ids.items() if not sids]
-    if genera_with_no_species_slot:
-        print(f"WARNING: these genera have zero species-head slots and can never be the final "
-              f"prediction: {genera_with_no_species_slot}. Give each a species_id (with "
-              f"is_resolved_species=false if genus-only) in {taxonomy_json}.")
+    genus_only_names = sorted(genus_id_to_genus_only_name.values())
 
     # Map class name to genus for genus accuracy calculation / reporting
     cls_name_to_genus = {info["name"]: info["genus"] for info in classes.values()}
@@ -162,7 +163,11 @@ def classify_detector_boxes(
             for i, valid_offset in enumerate(valid_indices):
                 global_idx = start_idx + valid_offset
                 genus_probs_matrix[global_idx] = genus_probs[i]
-                species_probs_matrix[global_idx] = species_probs[i]
+                # joint p(genus, species) = p(genus) x p(species | genus), per species slot
+                for gid_, sids in genus_id_to_species_ids.items():
+                    if sids:
+                        cond = species_probs[i][sids] / species_probs[i][sids].sum()
+                        species_probs_matrix[global_idx, sids] = genus_probs[i][gid_] * cond
 
                 # --- Genus-conditioned decoding ---
                 # Pick the genus head's top genus, then choose the best
@@ -176,16 +181,18 @@ def classify_detector_boxes(
                 candidate_sp_ids = genus_id_to_species_ids.get(pred_gid, [])
 
                 if candidate_sp_ids:
+                    # p(species | genus): the head's probabilities renormalized within the genus
                     candidate_probs = species_probs[i][candidate_sp_ids]
+                    candidate_probs = candidate_probs / candidate_probs.sum()
                     best_local = int(candidate_probs.argmax())
                     final_sp_id = candidate_sp_ids[best_local]
                     final_sp_conf = float(candidate_probs[best_local])
                     sp_name = species_id_to_classname.get(final_sp_id, "indeterminate_sp")
                     resolved = species_id_is_resolved.get(final_sp_id, True)
                 else:
-                    # Genus has no species-head slot at all (taxonomy not yet
-                    # updated for it) — fall back to reporting genus only.
-                    sp_name = f"{genus_id_map.get(pred_gid, 'unknown')}_indeterminate"
+                    # Genus with no species slot (genus-only, e.g. Henricia): report the genus.
+                    sp_name = genus_id_to_genus_only_name.get(
+                        pred_gid, f"{genus_id_map.get(pred_gid, 'unknown')}_indeterminate")
                     final_sp_conf = g_conf
                     resolved = False
 
@@ -230,18 +237,26 @@ def classify_detector_boxes(
     total_g = len(eval_genus_tp)
     acc_genus = (correct_g / total_g * 100) if total_g > 0 else 0.0
 
-    # Fine Species Accuracy (includes genus-only classes as exact-match targets now)
+    # Species accuracy on resolved-species ground truth
     eval_sp_tp = tp_df[tp_df["gt_label"].isin(species_names)]
     correct_sp = (eval_sp_tp["stage2_species"] == eval_sp_tp["gt_label"]).sum()
     total_sp = len(eval_sp_tp)
     acc_species = (correct_sp / total_sp * 100) if total_sp > 0 else 0.0
 
-    # Accuracy specifically on genus-only ground truth (e.g. Henricia, Sclerasterias)
-    genus_only_names = [n for sid, n in species_id_to_classname.items() if not species_id_is_resolved.get(sid, True)]
+    # Genus-only ground truth (e.g. cancer_sp, henricia, sclerasterias) is scored at genus level
     eval_gonly_tp = tp_df[tp_df["gt_label"].isin(genus_only_names)]
-    correct_gonly = (eval_gonly_tp["stage2_species"] == eval_gonly_tp["gt_label"]).sum()
+    correct_gonly = (eval_gonly_tp["pred_genus"] == eval_gonly_tp["gt_genus"]).sum()
     total_gonly = len(eval_gonly_tp)
     acc_gonly = (correct_gonly / total_gonly * 100) if total_gonly > 0 else float("nan")
+
+    # Per-label accuracy: species labels need the species, genus-only labels the genus
+    per_label = []
+    for lab, grp in tp_df.groupby("gt_label"):
+        if lab in genus_only_names:
+            ok = (grp["pred_genus"] == grp["gt_genus"]).sum()
+        else:
+            ok = (grp["stage2_species"] == lab).sum()
+        per_label.append((lab, ok, len(grp)))
 
     print("\n================ SYSTEM EVALUATION SUMMARY ================")
     print(f"Total Broad Detections Evaluated : {len(df)}")
@@ -250,7 +265,11 @@ def classify_detector_boxes(
     print(f"Stage 2 Genus Accuracy on TPs   : {acc_genus:.2f}% ({correct_g}/{total_g})")
     print(f"Stage 2 Species Accuracy on TPs : {acc_species:.2f}% ({correct_sp}/{total_sp})")
     if total_gonly > 0:
-        print(f"Stage 2 Genus-Only Accuracy     : {acc_gonly:.2f}% ({correct_gonly}/{total_gonly})  [{genus_only_names}]")
+        print(f"Stage 2 Genus-Only (at genus)   : {acc_gonly:.2f}% ({correct_gonly}/{total_gonly})  [{genus_only_names}]")
+    for lab, ok, n in per_label:
+        print(f"    {lab:<28s}: {ok / n * 100:6.2f}% ({ok}/{n})")
+    if per_label:
+        print(f"Stage 2 Macro Accuracy (labels) : {np.mean([ok / n for _, ok, n in per_label]) * 100:.2f}%")
     print("===========================================================\n")
 
 
