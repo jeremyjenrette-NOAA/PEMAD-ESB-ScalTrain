@@ -167,7 +167,7 @@ python config/train_classifier.py \
     --epochs "${CLS_EPOCHS}" \
     --num_workers 0 \
     --out_weights "${RUN_DIR}/weights/${LABEL}_tax.pt" \
-    --class_balance "${CLS_BALANCE:-sqrt}"
+    --class_balance "${CLS_BALANCE:-none}"
 
 cp "${TAXONOMY_JSON}" "${RUN_DIR}/weights/${LABEL}_taxonomy.json"   # the taxonomy these weights were trained with
 
